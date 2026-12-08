@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<title>点阵加载百分比计数 + 多种背景动画</title>
+<style>
+  :root {
+    --bg: #000000;
+    --dot-color: #3b5bfd;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg);
+    font-family: -apple-system, "Segoe UI", sans-serif;
+  }
+  .grid {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+  }
+  /* 圆点坐标、大小只在生成时写一次,动画过程中只改 opacity */
+  .dot {
+    position: absolute;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--dot-color);
+    opacity: 0.15;
+  }
+  .tabs {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 18px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    justify-content: center;
+    padding: 0 12px;
+    z-index: 10;
+  }
+  .tab {
+    padding: 7px 12px;
+    border-radius: 999px;
+    border: 1px solid rgba(59,91,253,0.4);
+    background: rgba(0,0,0,0.55);
+    color: #9aa0a6;
+    font-size: 12px;
+    cursor: pointer;
+    user-select: none;
+    backdrop-filter: blur(2px);
+  }
+  .tab.active {
+    background: var(--dot-color);
+    color: #fff;
+    border-color: var(--dot-color);
+  }
+</style>
+</head>
+<body>
+  <div class="grid" id="grid"></div>
+
+  <div class="tabs" id="tabs">
+    <div class="tab active" data-mode="waveTwinkle">斜向波浪闪烁</div>
+    <div class="tab" data-mode="ripple">中心水波纹</div>
+    <div class="tab" data-mode="radar">雷达扫描</div>
+    <div class="tab" data-mode="matrixRain">矩阵数据流</div>
+    <div class="tab" data-mode="breathingGlow">呼吸光晕</div>
+  </div>
+
+  <script>
+    // ---------- 1. 0-9 及 % 的 5x7 点阵字体 ----------
+    const FONT_5x7 = {
+      '0': ['01110','10001','10011','10101','11001','10001','01110'],
+      '1': ['00100','01100','00100','00100','00100','00100','01110'],
+      '2': ['01110','10001','00001','00010','00100','01000','11111'],
+      '3': ['11111','00010','00100','00010','00001','10001','01110'],
+      '4': ['00010','00110','01010','10010','11111','00010','00010'],
+      '5': ['11111','10000','11110','00001','00001','10001','01110'],
+      '6': ['00110','01000','10000','11110','10001','10001','01110'],
+      '7': ['11111','00001','00010','00100','01000','01000','01000'],
+      '8': ['01110','10001','10001','01110','10001','10001','01110'],
+      '9': ['01110','10001','10001','01111','00001','00010','01100'],
+      '%': ['11001','11010','00010','00100','01000','01011','10011'],
+    };
+
+    // 每个字体像素放大成 SCALE x SCALE 的固定点位块,
+    // 笔画由并排的多个固定圆点组成,不是放大单个圆点。
+    const SCALE = 2;
+    const GLYPH_W = 5 * SCALE;
+    const GLYPH_H = 7 * SCALE;
+    const GLYPH_GAP = 1;
+
+    function dilateGlyph(rows5x7) {
+      const out = [];
+      for (let r = 0; r < 7; r++) {
+        for (let s = 0; s < SCALE; s++) {
+          let line = '';
+          for (let c = 0; c < 5; c++) line += rows5x7[r][c].repeat(SCALE);
+          out.push(line);
+        }
+      }
+      return out;
+    }
+
+    // ---------- 2. 铺满整个屏幕的固定网格(不留空白) ----------
+    const spacing = 7;
+    const dotSize = 4;
+
+    const cols = Math.ceil(window.innerWidth / spacing) + 1;
+    const rows = Math.ceil(window.innerHeight / spacing) + 1;
+
+    const grid = document.getElementById('grid');
+    const centerX = (cols * spacing) / 2;
+    const centerY = (rows * spacing) / 2;
+    const maxRadius = Math.hypot(centerX, centerY);
+
+    const dots = [];
+    for (let gy = 0; gy < rows; gy++) {
+      for (let gx = 0; gx < cols; gx++) {
+        const el = document.createElement('div');
+        el.className = 'dot';
+        const x = gx * spacing + spacing / 2;
+        const y = gy * spacing + spacing / 2;
+        el.style.left = (x - dotSize / 2) + 'px';
+        el.style.top = (y - dotSize / 2) + 'px';
+        grid.appendChild(el);
+
+        dots.push({
+          el,
+          col: gx, row: gy, x, y,
+          dist: Math.hypot(x - centerX, y - centerY),
+          phase: (gx + gy) * 0.35 + Math.random() * 1.5,
+          twinkleSpeed: 0.8 + Math.random() * 0.6,
+          starSeed: Math.random() * 1000,
+          isTarget: false, // 是否属于当前数字笔画,每次数字变化时更新
+        });
+      }
+    }
+    // 方便按 (col,row) 快速定位到某个固定点
+    const dotAt = new Map();
+    dots.forEach(d => dotAt.set(d.row * cols + d.col, d));
+
+    // ---------- 3. 根据当前百分比,计算哪些固定点位属于数字笔画 ----------
+    let currentPercent = -1; // 强制第一帧计算一次
+
+    function applyPercent(percent) {
+      const text = String(percent) + '%';
+      const glyphs = text.split('').map(ch => dilateGlyph(FONT_5x7[ch]));
+
+      const areaW = glyphs.length * GLYPH_W + (glyphs.length - 1) * GLYPH_GAP;
+      const areaH = GLYPH_H;
+      const offsetX = Math.round((cols - areaW) / 2);
+      const offsetY = Math.round((rows - areaH) / 2);
+
+      // 先把所有点重置为"非数字"
+      for (const d of dots) d.isTarget = false;
+
+      glyphs.forEach((bitmap, gi) => {
+        const startCol = offsetX + gi * (GLYPH_W + GLYPH_GAP);
+        for (let r = 0; r < GLYPH_H; r++) {
+          for (let c = 0; c < GLYPH_W; c++) {
+            if (bitmap[r][c] === '1') {
+              const gx = startCol + c;
+              const gy = offsetY + r;
+              const d = dotAt.get(gy * cols + gx);
+              if (d) d.isTarget = true;
+            }
+          }
+        }
+      });
+    }
+
+    // ---------- 4. 百分比循环计数:1% -> 100%,数字本身是直接切换,没有出场动画 ----------
+    const STEP_MS = 120;            // 每加 1% 停留的时间
+    const TOTAL_MS = STEP_MS * 100; // 走完一整圈 1%~100% 的时间
+
+    // ---------- 5. 背景点动画:5 种可切换样式,只改 opacity,不改坐标和大小 ----------
+    function waveTwinkle(d, time) {
+      const wave = Math.sin(time * 1.35 - d.phase) * 0.5 + 0.5;
+      const twinkle = Math.sin(time * (d.twinkleSpeed + 0.2) + d.phase * 2) * 0.5 + 0.5;
+      const mix = wave * 0.7 + twinkle * 0.3;
+      return 0.08 + mix * 0.5;
+    }
+
+    function ripple(d, time) {
+      const period = 2.6;
+      const bandWidth = 60;
+      const phase = (time % period) / period;
+      const ringR = phase * maxRadius;
+      const diff = Math.abs(d.dist - ringR);
+      let ratio = 1 - diff / bandWidth;
+      if (ratio < 0) ratio = 0;
+      return 0.08 + ratio * 0.75;
+    }
+
+    // 雷达扫描:一条光束绕中心旋转,身后拖着渐暗的扫描尾迹,经典雷达科技感
+    function radar(d, time) {
+      const sweepSpeed = 1.1;       // 扫描角速度(弧度/秒)
+      const tailWidth = 1.3;        // 尾迹长度(弧度)
+      const sweepAngle = (time * sweepSpeed) % (Math.PI * 2);
+      const dotAngle = Math.atan2(d.y - centerY, d.x - centerX);
+
+      let back = (sweepAngle - dotAngle) % (Math.PI * 2);
+      if (back < 0) back += Math.PI * 2;
+
+      let ratio = 0;
+      if (back < tailWidth) ratio = 1 - back / tailWidth;
+
+      // 越靠外圈响应越弱一点,模拟雷达信号衰减
+      const falloff = 1 - Math.min(d.dist / maxRadius, 1) * 0.4;
+      return 0.08 + ratio * 0.85 * falloff;
+    }
+
+    // 矩阵数据流:每一列各自往下"掉落"一段带尾迹的亮条,经典科技代码雨效果
+    function colSeed(col) {
+      const v = Math.sin(col * 91.7) * 43758.5453;
+      return v - Math.floor(v);
+    }
+
+    function matrixRain(d, time) {
+      const trailLength = 10;                     // 尾迹长度(格数)
+      const seed = colSeed(d.col);
+      const speed = 10 + seed * 14;                // 每列掉落速度不同(格/秒)
+      const loopLen = rows + trailLength;
+      const headRow = (time * speed + seed * loopLen) % loopLen - trailLength / 2;
+
+      const diff = headRow - d.row;
+      if (diff >= 0 && diff < trailLength) {
+        const ratio = 1 - diff / trailLength;
+        return 0.08 + ratio * 0.9;
+      }
+      return 0.08;
+    }
+
+    // 呼吸光晕:一团柔和的光晕在屏幕中心缓慢地放大缩小,安静有质感
+    function breathingGlow(d, time) {
+      const period = 3.2;
+      const breathe = Math.sin((time / period) * Math.PI * 2) * 0.5 + 0.5; // 0~1
+      const glowRadius = 70 + breathe * 160;
+      let ratio = 1 - d.dist / glowRadius;
+      if (ratio < 0) ratio = 0;
+      ratio = ratio * ratio; // 让中心更亮、边缘更柔和地过渡
+      return 0.08 + ratio * 0.8;
+    }
+
+    const bgStyles = { waveTwinkle, ripple, radar, matrixRain, breathingGlow };
+    let currentBgStyle = 'waveTwinkle';
+
+    document.getElementById('tabs').addEventListener('click', (e) => {
+      const tab = e.target.closest('.tab');
+      if (!tab) return;
+      document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+      tab.classList.add('active');
+      currentBgStyle = tab.dataset.mode;
+    });
+
+    // ---------- 6. 主循环 ----------
+    function frame(tMs) {
+      const percentIndex = Math.floor((tMs % TOTAL_MS) / STEP_MS); // 0~99
+      const percent = percentIndex + 1; // 1~100
+      if (percent !== currentPercent) {
+        currentPercent = percent;
+        applyPercent(percent);
+      }
+
+      const time = tMs / 1000;
+      const styleFn = bgStyles[currentBgStyle];
+
+      for (const d of dots) {
+        if (d.isTarget) {
+          // 数字笔画:静态常亮,不参与任何动画
+          d.el.style.opacity = 1;
+        } else {
+          d.el.style.opacity = styleFn(d, time).toFixed(3);
+        }
+      }
+
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+  </script>
+</body>
+</html>
